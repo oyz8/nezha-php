@@ -1,35 +1,39 @@
-/**
- * CF Keepalive Worker
- *  - 定时访问 URL 列表（cron 触发）
- *  - 自动处理 byethost 的 aes.js 挑战（key=a, iv=b, AES-128-CBC，无 padding）
- *  - Streamlit 应用保活（disambiguate + resume）
- *  - 添加 URL 时自动错峰
- *  - 禁用的 URL 默认折叠，可手动展开
- *  - 前端 UI 管理 URL（需要密码）
- *  - /add-url 公开接口
- */
-
 import { createDecipheriv } from 'node:crypto';
 
 // ============================================================
 // 常量
 // ============================================================
-const UA = "Mozilla/5.0 (compatible; Let's Encrypt validation server; +https://www.letsencrypt.org)";
+// 伪装成真实 Chrome —— EdgeOne / Cloudflare 对 "Let's Encrypt" UA 会直接拦
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36";
 
 const BASE_HEADERS = {
   'User-Agent': UA,
-  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+  'Accept-Language': 'zh-CN,zh;q=0.9',
   'Cache-Control': 'no-cache',
   'Pragma': 'no-cache',
+  'Upgrade-Insecure-Requests': '1',
 };
 
 const LOG_KEEP = 500;
 const FAIL_THRESHOLD = 5;
-const RETRY_AFTER_DISABLE_MS = 30 * 60 * 1000;   // 30 分钟
+const RETRY_AFTER_DISABLE_MS = 30 * 60 * 1000;   // 自动禁用后 30 分钟重试
 
 const DEFAULT_INTERVAL           = 300;
 const DEFAULT_INTERVAL_STREAMLIT = 600;
+const MIN_INTERVAL = 20;
+
+// burst
+const BURST_ROUNDS = 3;
+const BURST_GAP_MS = 20000;
+const BURST_TIME_BUDGET_MS = 45000;
+
+// 并发 / 超时
+const CHECK_CONCURRENCY = 8;      // 同时并行的「域名」数（不是 URL 数）
+const FETCH_TIMEOUT_MS  = 12000;
+
+// 5xx / 429 后对该 URL 的冷却时间
+const SERVER_ERROR_COOLDOWN_MS = 60000;
 
 // ============================================================
 // 工具
@@ -58,14 +62,18 @@ function htmlResponse(html) {
   });
 }
 
+function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  return fetch(url, { ...options, signal });
+}
+
 // ============================================================
 // 认证
 // ============================================================
 function checkAuth(request, env) {
   const expected = env.ADMIN_PASSWORD;
   if (!expected) return true;
-  const token = request.headers.get('X-Auth-Token');
-  return token === expected;
+  return request.headers.get('X-Auth-Token') === expected;
 }
 
 // ============================================================
@@ -106,7 +114,7 @@ function withI1(url) {
 async function fetchWithChallenge(url) {
   let r1;
   try {
-    r1 = await fetch(url, { headers: BASE_HEADERS, redirect: 'manual' });
+    r1 = await fetchWithTimeout(url, { headers: BASE_HEADERS, redirect: 'manual' });
   } catch (e) {
     return { status: 0, ok: false, body: '', challenged: false, error: e.message };
   }
@@ -143,7 +151,7 @@ async function fetchWithChallenge(url) {
   const step2Url = withI1(url);
   let r2;
   try {
-    r2 = await fetch(step2Url, {
+    r2 = await fetchWithTimeout(step2Url, {
       headers: {
         ...BASE_HEADERS,
         'Referer': url,
@@ -175,8 +183,7 @@ async function fetchWithChallenge(url) {
 // ============================================================
 function isStreamlitUrl(url) {
   try {
-    const u = new URL(url);
-    const h = u.hostname.toLowerCase();
+    const h = new URL(url).hostname.toLowerCase();
     return h === 'streamlit.app' || h.endsWith('.streamlit.app');
   } catch {
     return false;
@@ -190,7 +197,7 @@ function resolveInterval(url, raw) {
   if (raw === undefined || raw === null || raw === '') return fallback;
   const n = parseInt(raw, 10);
   if (!Number.isFinite(n) || n <= 0) return fallback;
-  return Math.max(60, n);
+  return Math.max(MIN_INTERVAL, n);
 }
 
 function uuidFromString(str) {
@@ -219,7 +226,7 @@ async function doStreamlitKeepalive(url) {
 
   let r1;
   try {
-    r1 = await fetch(base + '/api/v2/app/disambiguate', {
+    r1 = await fetchWithTimeout(base + '/api/v2/app/disambiguate', {
       method: 'GET',
       headers: {
         'User-Agent': UA,
@@ -248,7 +255,7 @@ async function doStreamlitKeepalive(url) {
 
   let r2;
   try {
-    r2 = await fetch(base + '/api/v2/app/resume', {
+    r2 = await fetchWithTimeout(base + '/api/v2/app/resume', {
       method: 'POST',
       headers: {
         'User-Agent': UA,
@@ -310,6 +317,7 @@ function ensureDB(db) {
           fail_count INTEGER DEFAULT 0,
           disabled INTEGER DEFAULT 0,
           disabled_at INTEGER DEFAULT 0,
+          has_challenge INTEGER DEFAULT 0,
           last_visit INTEGER DEFAULT 0,
           last_success INTEGER DEFAULT 0,
           last_status INTEGER DEFAULT 0,
@@ -328,7 +336,10 @@ function ensureDB(db) {
 
       try {
         await db.prepare(`ALTER TABLE urls ADD COLUMN disabled_at INTEGER DEFAULT 0`).run();
-      } catch (e) { /* 字段已存在 */ }
+      } catch (e) {}
+      try {
+        await db.prepare(`ALTER TABLE urls ADD COLUMN has_challenge INTEGER DEFAULT 0`).run();
+      } catch (e) {}
     })().catch(err => {
       dbInitPromise = null;
       throw err;
@@ -389,12 +400,14 @@ async function recordResult(db, id, result) {
   ).bind(id).first();
 
   const isManualDisabled = row && row.disabled === 1 && (!row.disabled_at || row.disabled_at === 0);
+  const challenged = result.challenged ? 1 : 0;
 
   if (result.ok) {
     await db.prepare(
       `UPDATE urls SET fail_count=0, disabled=0, disabled_at=0,
+       has_challenge = CASE WHEN ? = 1 THEN 1 ELSE has_challenge END,
        last_visit=?, last_success=?, last_status=?, last_error='' WHERE id=?`
-    ).bind(nowMs(), nowSec(), result.status, id).run();
+    ).bind(challenged, nowMs(), nowSec(), result.status, id).run();
     return;
   }
 
@@ -405,15 +418,34 @@ async function recordResult(db, id, result) {
     return;
   }
 
+  // 5xx / 429 不计入 fail_count —— 避免被 CDN 风控打成"永久禁用"
+  const isServerError = (result.status >= 500 && result.status < 600) || result.status === 429;
+
+  if (isServerError) {
+    // 只更新 last_visit / last_status / last_error，fail_count 保持
+    await db.prepare(
+      `UPDATE urls SET last_visit=?, last_status=?, last_error=?,
+       has_challenge = CASE WHEN ? = 1 THEN 1 ELSE has_challenge END
+       WHERE id=?`
+    ).bind(
+      nowMs(), result.status,
+      ('HTTP ' + result.status + (result.error ? ' ' + result.error : '')).slice(0, 200),
+      challenged, id
+    ).run();
+    return;
+  }
+
   const fails = (row?.fail_count || 0) + 1;
   const willDisable = fails >= FAIL_THRESHOLD ? 1 : 0;
   const disabledAt = willDisable ? nowMs() : 0;
 
   await db.prepare(
     `UPDATE urls SET fail_count=?, disabled=?, disabled_at=?,
+     has_challenge = CASE WHEN ? = 1 THEN 1 ELSE has_challenge END,
      last_visit=?, last_status=?, last_error=? WHERE id=?`
   ).bind(
-    fails, willDisable, disabledAt, nowMs(), result.status || 0,
+    fails, willDisable, disabledAt, challenged,
+    nowMs(), result.status || 0,
     (result.error || '').slice(0, 200), id
   ).run();
 }
@@ -423,7 +455,17 @@ async function recordResult(db, id, result) {
 // ============================================================
 function shouldSkip(record) {
   const now = nowMs();
-  return now - (record.last_visit || 0) < (record.interval_sec || DEFAULT_INTERVAL) * 1000;
+  const interval = (record.interval_sec || DEFAULT_INTERVAL) * 1000;
+  const sinceLast = now - (record.last_visit || 0);
+
+  if (sinceLast < interval) return true;
+
+  // 上次是 5xx / 429 → 冷却 60 秒再试
+  const s = record.last_status || 0;
+  if (((s >= 500 && s < 600) || s === 429) && sinceLast < SERVER_ERROR_COOLDOWN_MS) {
+    return true;
+  }
+  return false;
 }
 
 async function checkOne(db, record, force = false) {
@@ -461,35 +503,102 @@ async function checkOne(db, record, force = false) {
   return r;
 }
 
+function hostOf(url) {
+  try { return new URL(url).hostname.toLowerCase(); } catch { return url; }
+}
+
+// 按域名分组：同域名串行，不同域名并行
 async function checkAll(db, force = false) {
   const urls = await listUrls(db);
   const now = nowMs();
   const results = [];
 
+  // 1. 过滤 disabled
+  const queue = [];
   for (const u of urls) {
     let forceThis = force;
 
     if (u.disabled && !force) {
       const canRetry = u.disabled_at && u.disabled_at > 0
                     && (now - u.disabled_at) >= RETRY_AFTER_DISABLE_MS;
-
       if (!canRetry) {
         results.push({ id: u.id, url: u.url, skipped: true, reason: 'disabled' });
         continue;
       }
-
       forceThis = true;
     }
 
-    try {
-      const r = await checkOne(db, u, forceThis);
-      results.push({ id: u.id, url: u.url, ...r });
-    } catch (e) {
-      results.push({ id: u.id, url: u.url, error: e.message });
-    }
+    queue.push({ u, forceThis });
   }
+
+  if (!queue.length) {
+    await pruneLogs(db);
+    return results;
+  }
+
+  // 2. 按 host 分组
+  const byHost = new Map();
+  for (const item of queue) {
+    const h = hostOf(item.u.url);
+    if (!byHost.has(h)) byHost.set(h, []);
+    byHost.get(h).push(item);
+  }
+
+  // 3. 每个 host 一个串行 worker；不同 host 并行，最多 CHECK_CONCURRENCY 个 host
+  const hostGroups = Array.from(byHost.values());
+  let cursor = 0;
+
+  const runGroup = async (group) => {
+    for (const { u, forceThis } of group) {
+      try {
+        const r = await checkOne(db, u, forceThis);
+        results.push({ id: u.id, url: u.url, ...r });
+      } catch (e) {
+        results.push({ id: u.id, url: u.url, error: e.message });
+      }
+    }
+  };
+
+  const workerCount = Math.min(CHECK_CONCURRENCY, hostGroups.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= hostGroups.length) return;
+      await runGroup(hostGroups[idx]);
+    }
+  });
+
+  await Promise.all(workers);
   await pruneLogs(db);
   return results;
+}
+
+// 一分钟 cron 内分多轮执行；带时间预算
+async function checkAllBurst(db, rounds = BURST_ROUNDS, gapMs = BURST_GAP_MS,
+                            budgetMs = BURST_TIME_BUDGET_MS) {
+  const startedAt = Date.now();
+
+  for (let i = 0; i < rounds; i++) {
+    if (i > 0) {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed + gapMs > budgetMs) {
+        console.log(`burst stop: budget exceeded (${elapsed}ms)`);
+        break;
+      }
+      await new Promise(r => setTimeout(r, gapMs));
+    }
+
+    try {
+      await checkAll(db, false);
+    } catch (e) {
+      console.error('burst round ' + i + ' error:', e.message);
+    }
+
+    if (Date.now() - startedAt > budgetMs) {
+      console.log(`burst stop after round ${i}: budget exceeded`);
+      break;
+    }
+  }
 }
 
 // ============================================================
@@ -1046,6 +1155,8 @@ tbody tr:last-child td { border-bottom: 0; }
 :root[data-theme="dark"] .badge-streamlit { background: rgba(167,139,250,.15); color: #c4b5fd; }
 .badge-shield { background: rgba(59,130,246,.1); color: #1d4ed8; border-color: rgba(59,130,246,.2); }
 :root[data-theme="dark"] .badge-shield { background: rgba(96,165,250,.15); color: #93c5fd; }
+.badge-plain { background: rgba(100,116,139,.1); color: #475569; border-color: rgba(100,116,139,.15); }
+:root[data-theme="dark"] .badge-plain { background: rgba(148,163,184,.15); color: #cbd5e1; }
 
 /* ── 日志 ─────────────────────────── */
 .log {
@@ -1261,7 +1372,7 @@ tbody tr:last-child td { border-bottom: 0; }
 <body>
 
 <!-- ══════════ GitHub 角标（仅登录页显示） ══════════ -->
-<a id="githubCorner" href="https://github.com/oyz8/nezha-php" target="_blank" rel="noopener"
+<a id="githubCorner" href="https://github.com/oyz8" target="_blank" rel="noopener"
    class="github-corner hidden" aria-label="View source on GitHub">
   <svg viewBox="0 0 250 250" aria-hidden="true">
     <path class="gh-bg" d="M0,0 L115,115 L130,115 L142,142 L250,250 L250,0 Z"></path>
@@ -1356,15 +1467,16 @@ tbody tr:last-child td { border-bottom: 0; }
     </div>
     <div class="row">
       <input id="urlInput" type="text" placeholder="https://xxx.streamlit.app 或 https://example.com/path" />
-      <input id="intervalInput" type="number" style="max-width: 110px;" value="300" min="60" title="检查间隔（秒）" />
+      <input id="intervalInput" type="number" style="max-width: 110px;" value="300" min="20" title="检查间隔（秒）" />
       <button id="addBtn" class="btn-primary">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         <span>添加</span>
       </button>
     </div>
     <div class="hint">
-      第二个输入框是检查间隔秒数（最小 <b>60</b>）。<br>
+      第二个输入框是检查间隔秒数（最小 <b>20</b>）。<br>
       普通 URL 默认 <b>300s</b>，<span class="badge badge-streamlit" style="margin:0 2px;">streamlit.app</span> 自动切换为 <b>600s</b>；可手动修改，手动值优先。<br>
+      Cron 每分钟触发一次，内部按 <b>0s / 20s / 40s</b> 分三轮执行，手动填 <b>20s</b> 也能真正生效。<br>
       所有 URL 添加时会自动错峰，避免同一时刻集中请求。
     </div>
   </section>
@@ -1577,9 +1689,14 @@ async function api(path, method, body) {
 
 /* ── 构建单个 URL 行 ─────────────── */
 function buildRow(u) {
-  var typeCell = isStreamlit(u.url)
-    ? '<span class="badge badge-streamlit">streamlit.app</span>'
-    : '<span class="badge badge-shield">aes.js 盾</span>';
+  var typeCell;
+  if (isStreamlit(u.url)) {
+    typeCell = '<span class="badge badge-streamlit">streamlit.app</span>';
+  } else if (u.has_challenge) {
+    typeCell = '<span class="badge badge-shield">aes.js 盾</span>';
+  } else {
+    typeCell = '<span class="badge badge-plain">普通链接</span>';
+  }
 
   var status;
   if (u.disabled) {
@@ -1929,7 +2046,7 @@ export default {
     ctx.waitUntil((async () => {
       try {
         await ensureDB(env.DB);
-        await checkAll(env.DB, false);
+        await checkAllBurst(env.DB, BURST_ROUNDS, BURST_GAP_MS, BURST_TIME_BUDGET_MS);
       } catch (e) {
         console.error('cron error:', e);
         try { await addLog(env.DB, 'ERROR', 'CRON ERROR ' + e.message); } catch (err) {}
